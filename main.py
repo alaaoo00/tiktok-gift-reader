@@ -1,15 +1,18 @@
 import asyncio
 import itertools
 import os
+import random
 import threading
 import time
 from collections import deque
 
+import aiohttp
 from flask import Flask, jsonify, request, render_template_string
 
 # ================= الإعدادات =================
 DEFAULT_USER = os.environ.get("TIKTOK_USER", "nova_scrolls")
-RETRY_SECONDS = 15
+MIN_RETRY_SECONDS = 300  # 5 دقائق كحد أدنى
+MAX_RETRY_SECONDS = 600  # 10 دقائق كحد أقصى
 # =============================================
 
 app = Flask(__name__)
@@ -19,6 +22,7 @@ counter = itertools.count(1)
 lock = threading.Lock()
 
 reconnect_event = threading.Event()
+consecutive_failures = 0
 
 state = {
     "username": DEFAULT_USER,
@@ -26,8 +30,18 @@ state = {
     "message": "جاري بدء التشغيل...",
     "target_gift": "",
     "speech_template": "شكراً {sender} على {gift}",
-    "is_active": True,  # جديد: حالة التشغيل/الإيقاف
+    "is_active": True,
+    "is_live": False,  # جديد: حالة البث
 }
+
+# User-Agents عشوائية لتجنب الكشف
+USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15",
+]
 
 try:
     from TikTokLive import TikTokLiveClient
@@ -51,10 +65,32 @@ def dig(obj, *paths, default=None):
     return default
 
 
+async def check_if_live(username: str) -> bool:
+    """فحص خفيف إذا كان الحساب لايف بدون استخدام TikTokLive"""
+    try:
+        headers = {
+            "User-Agent": random.choice(USER_AGENTS),
+            "Referer": "https://www.tiktok.com/",
+        }
+        url = f"https://www.tiktok.com/@{username}/live"
+        
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                # إذا رجع 200 ومحتوى الصفحة يحتوي على علامات البث المباشر
+                if resp.status == 200:
+                    text = await resp.text()
+                    # تيك توك يضع هذه العلامات في صفحة البث المباشر
+                    return "liveRoom" in text.lower() or "livestream" in text.lower()
+                return False
+    except Exception as e:
+        print(f"⚠️ فشل فحص البث: {e}")
+        return True  # إذا فشل الفحص، نحاول الاتصال anyway
+
+
 def add_gift(sender, gift_name, count):
     with lock:
         if not state["is_active"]:
-            return  # متوقف - لا نضيف هدايا
+            return
         target = state["target_gift"].strip().lower()
         if target and target not in gift_name.strip().lower():
             print(f"⏭️ تجاهل: {sender} - {gift_name}")
@@ -90,15 +126,19 @@ async def handle_gift(event):
 
 
 async def handle_connect(event):
+    global consecutive_failures
     with lock:
         state["connected"] = True
+        state["is_live"] = True
         state["message"] = f"متصل ببث @{state['username']} ✅"
+        consecutive_failures = 0
     print(state["message"])
 
 
 async def handle_disconnect(event):
     with lock:
         state["connected"] = False
+        state["is_live"] = False
         state["message"] = "انقطع الاتصال، جاري إعادة المحاولة..."
     print("⚠️ انقطع الاتصال")
 
@@ -125,12 +165,38 @@ def register(client, new_evt, old_name, handler):
 
 
 async def tiktok_loop():
+    global consecutive_failures
+    
     while True:
         with lock:
             state["connected"] = False
-            state["message"] = f"جاري الاتصال بـ @{state['username']} ..."
+            username = state["username"]
+        
+        # فحص ذكي: هل الحساب لايف فعلاً؟
+        with lock:
+            state["message"] = f"🔍 فحص @{username}..."
+        
+        is_live = await check_if_live(username)
+        
+        if not is_live:
+            with lock:
+                state["is_live"] = False
+                state["message"] = f"@{username} غير لايف حالياً - انتظار 5 دقائق..."
+                consecutive_failures = 0  # لا نعتبر هذا فشل
+            
+            print(f"💤 @{username} غير لايف، انتظار 5 دقائق")
+            
+            # انتظار طويل بدون محاولة اتصال
+            reconnect_event.wait(timeout=MIN_RETRY_SECONDS)
+            reconnect_event.clear()
+            continue
+        
+        # الحساب لايف - نحاول الاتصال
+        with lock:
+            state["message"] = f"جاري الاتصال بـ @{username} ..."
+        
         try:
-            client = TikTokLiveClient(unique_id=state["username"])
+            client = TikTokLiveClient(unique_id=username)
             register(client, GiftEvent, "gift", handle_gift)
             register(client, ConnectEvent, "connect", handle_connect)
             register(client, DisconnectEvent, "disconnect", handle_disconnect)
@@ -142,14 +208,21 @@ async def tiktok_loop():
 
             with lock:
                 state["message"] = "انتهى البث أو انقطع الاتصال."
+                consecutive_failures += 1
+        
         except Exception as e:
             msg = str(e)
             with lock:
                 state["connected"] = False
-                if ("LIVE_NOT_FOUND" in msg or "not live" in msg.lower() or
-                    "user_not_found" in msg.lower() or "UserOffline" in msg or
-                    "Offline" in msg):
-                    state["message"] = f"@{state['username']} غير لايف الآن — شغّل البث وسيتصل تلقائياً."
+                consecutive_failures += 1
+                
+                if "RATE_LIMIT" in msg or "rate_limit" in msg.lower():
+                    wait_time = MAX_RETRY_SECONDS
+                    state["message"] = f"⚠️ حظر مؤقت - انتظر {wait_time//60} دقيقة"
+                elif ("LIVE_NOT_FOUND" in msg or "not live" in msg.lower() or
+                      "user_not_found" in msg.lower() or "UserOffline" in msg or
+                      "Offline" in msg):
+                    state["message"] = f"@{username} أنهى البث - انتظار..."
                 else:
                     state["message"] = f"خطأ: {msg[:120]}"
             print("❌", msg)
@@ -157,7 +230,22 @@ async def tiktok_loop():
         with lock:
             state["connected"] = False
         
-        reconnect_event.wait(timeout=RETRY_SECONDS)
+        # حساب وقت الانتظار مع random delay
+        if consecutive_failures > 0:
+            base_wait = min(
+                MIN_RETRY_SECONDS * (2 ** min(consecutive_failures - 1, 2)),
+                MAX_RETRY_SECONDS
+            )
+        else:
+            base_wait = MIN_RETRY_SECONDS
+        
+        # إضافة random delay (±30 ثانية) لكسر النمط
+        random_delay = random.randint(-30, 30)
+        wait_time = max(60, base_wait + random_delay)
+        
+        print(f"⏳ الانتظار {wait_time} ثانية (فشل متتالي: {consecutive_failures})")
+        
+        reconnect_event.wait(timeout=wait_time)
         reconnect_event.clear()
 
 
@@ -182,6 +270,7 @@ def api_state():
             "target_gift": state["target_gift"],
             "speech_template": state["speech_template"],
             "is_active": state["is_active"],
+            "is_live": state["is_live"],
             "latest_id": latest,
         })
 
@@ -211,6 +300,7 @@ def api_config():
 
 @app.route("/api/change_user", methods=["POST"])
 def api_change_user():
+    global consecutive_failures
     data = request.get_json(silent=True) or {}
     new_user = str(data.get("username", "")).strip().lstrip("@")[:50]
     
@@ -220,17 +310,18 @@ def api_change_user():
     with lock:
         state["username"] = new_user
         state["connected"] = False
-        state["message"] = f"جاري الاتصال بـ @{new_user} ..."
+        state["is_live"] = False
+        state["message"] = f"جاري الفحص @{new_user} ..."
+        consecutive_failures = 0
     
     reconnect_event.set()
     
     print(f"🔄 تغيير الحساب إلى @{new_user}")
-    return jsonify({"ok": True, "username": new_user, "message": f"جاري الاتصال بـ @{new_user}"})
+    return jsonify({"ok": True, "username": new_user, "message": f"جاري الفحص @{new_user}"})
 
 
 @app.route("/api/toggle", methods=["POST"])
 def api_toggle():
-    """تبديل حالة التشغيل/الإيقاف"""
     with lock:
         state["is_active"] = not state["is_active"]
         is_active = state["is_active"]
@@ -262,7 +353,7 @@ HTML_PAGE = """
   input,select,textarea{width:100%;padding:12px;border-radius:10px;border:1px solid #444;background:#000;color:#fff;font-size:16px;box-sizing:border-box;margin-top:6px}
   textarea{min-height:70px;resize:vertical;font-family:inherit}
   .dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#888;margin-left:6px}
-  .on{background:#0f0}.off{background:#f33}
+  .on{background:#0f0}.off{background:#f33}.checking{background:#ff9800}
   .row{font-size:15px;padding:8px;border-bottom:1px solid #2a2a2a}
   small{color:#aaa;display:block;margin-top:4px}
   label{font-size:14px;color:#ccc}
@@ -272,6 +363,8 @@ HTML_PAGE = """
   .status-badge{display:inline-block;padding:4px 10px;border-radius:6px;font-size:13px;margin-right:6px}
   .badge-active{background:#4CAF50;color:#fff}
   .badge-stopped{background:#f44336;color:#fff}
+  .warning{background:#ff9800;color:#000;padding:10px;border-radius:8px;margin-top:8px;font-size:14px}
+  .info{background:#2196F3;color:#fff;padding:10px;border-radius:8px;margin-top:8px;font-size:14px}
 </style>
 </head>
 <body>
@@ -285,6 +378,12 @@ HTML_PAGE = """
     <span class="status-badge" id="activeBadge">● شغّال</span>
   </div>
   <div class="user-display" id="userDisplay">@nova_scrolls</div>
+  <div id="liveStatus" class="info" style="display:none">
+    📡 حالة البث: <span id="liveText">غير لايف</span>
+  </div>
+  <div id="rateLimitWarning" style="display:none" class="warning">
+    ⚠️ تيك توك حظر الاتصال مؤقتاً. انتظر أو غيّر الحساب.
+  </div>
 </div>
 
 <div class="card">
@@ -432,6 +531,7 @@ document.getElementById('changeUser').onclick = async () => {
       document.getElementById('userChanged').textContent = "✅ تم تغيير الحساب إلى @" + j.username;
       document.getElementById('newUser').value = '';
       document.getElementById('userDisplay').textContent = '@' + j.username;
+      document.getElementById('rateLimitWarning').style.display = 'none';
     } else {
       document.getElementById('userChanged').textContent = "❌ " + j.message;
     }
@@ -481,8 +581,37 @@ async function refreshState(){
   try{
     const s = await (await fetch('/api/state')).json();
     document.getElementById('status').textContent = s.message;
-    document.getElementById('dot').className = 'dot ' + (s.connected ? 'on':'off');
+    
+    // لون النقطة حسب الحالة
+    const dot = document.getElementById('dot');
+    if(s.connected) dot.className = 'dot on';
+    else if(s.message.includes('فحص')) dot.className = 'dot checking';
+    else dot.className = 'dot off';
+    
     document.getElementById('userDisplay').textContent = '@' + s.username;
+    
+    // حالة البث
+    const liveDiv = document.getElementById('liveStatus');
+    const liveText = document.getElementById('liveText');
+    if(s.is_live){
+      liveDiv.style.display = 'block';
+      liveText.textContent = '🟢 لايف الآن';
+      liveDiv.className = 'info';
+    } else if(s.message.includes('غير لايف')){
+      liveDiv.style.display = 'block';
+      liveText.textContent = '🔴 غير لايف - انتظار 5 دقائق';
+      liveDiv.className = 'warning';
+    } else {
+      liveDiv.style.display = 'none';
+    }
+    
+    // تحذير الحظر
+    if(s.message.includes('RATE_LIMIT') || s.message.includes('حظر')){
+      document.getElementById('rateLimitWarning').style.display = 'block';
+    } else {
+      document.getElementById('rateLimitWarning').style.display = 'none';
+    }
+    
     if(lastId === null) lastId = s.latest_id;
     if(document.getElementById('target').value === "" && s.target_gift)
       document.getElementById('target').value = s.target_gift;

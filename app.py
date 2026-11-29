@@ -194,6 +194,15 @@ def run_tiktok_thread():
     loop.run_until_complete(tiktok_loop())
 
 
+# بدء TikTokLive thread تلقائياً (يعمل مع gunicorn و python مباشرة)
+def _start_bg():
+    print("🚀 بدء TikTokLive thread...")
+    t = threading.Thread(target=run_tiktok_thread, daemon=False)
+    t.start()
+
+threading.Timer(2, _start_bg).start()
+
+
 # ------------------ واجهة الويب ------------------
 @app.route("/")
 def index():
@@ -561,11 +570,5 @@ setInterval(poll, 1500);
 </html>
 """
 
-if __name__ == "__main__":
-    print("🚀 بدء التطبيق...")
-    tiktok_thread = threading.Thread(target=run_tiktok_thread, daemon=False)
-    tiktok_thread.start()
-    print("✅ تم بدء TikTokLive thread")
-    
-    port = int(os.environ.get("PORT", 8080))
-    app.run(host="0.0.0.0", port=port, threaded=True)
+port = int(os.environ.get("PORT", 8080))
+app.run(host="0.0.0.0", port=port, threaded=True)

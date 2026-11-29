@@ -9,7 +9,7 @@ from flask import Flask, jsonify, request, render_template_string
 
 # ================= الإعدادات =================
 DEFAULT_USER = os.environ.get("TIKTOK_USER", "nova_scrolls")
-RETRY_SECONDS = 60  # زيادة من 15 إلى 60 ثانية لتقليل الحظر
+RETRY_SECONDS = 60
 # =============================================
 
 app = Flask(__name__)
@@ -167,7 +167,6 @@ async def tiktok_loop():
         with lock:
             state["connected"] = False
         
-        # انتظار أطول عند الفشل المتتالي
         if consecutive_failures > 0:
             wait_time = min(
                 RETRY_SECONDS * (2 ** min(consecutive_failures - 1, 3)),
@@ -555,4 +554,5 @@ setInterval(poll, 1500);
 
 if __name__ == "__main__":
     threading.Thread(target=run_tiktok_thread, daemon=True).start()
-    app.run(host="0.0.0.0", port=8080, threaded=True)
+    port = int(os.environ.get("PORT", 8080))
+    app.run(host="0.0.0.0", port=port, threaded=True)

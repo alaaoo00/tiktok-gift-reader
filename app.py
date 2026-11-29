@@ -7,10 +7,8 @@ from collections import deque
 
 from flask import Flask, jsonify, request, render_template_string
 
-# ================= الإعدادات =================
 DEFAULT_USER = os.environ.get("TIKTOK_USER", "nova_scrolls")
 RETRY_SECONDS = 60
-# =============================================
 
 app = Flask(__name__)
 
@@ -130,16 +128,23 @@ def register(client, new_evt, old_name, handler):
 async def tiktok_loop():
     global consecutive_failures
     
+    print("🚀 بدء TikTokLive loop...")
+    
     while True:
         with lock:
             state["connected"] = False
             state["message"] = f"جاري الاتصال بـ @{state['username']} ..."
+        
+        print(f"📡 محاولة الاتصال بـ @{state['username']}...")
+        
         try:
             client = TikTokLiveClient(unique_id=state["username"])
             register(client, GiftEvent, "gift", handle_gift)
             register(client, ConnectEvent, "connect", handle_connect)
             register(client, DisconnectEvent, "disconnect", handle_disconnect)
 
+            print("⏳ جاري بدء الاتصال...")
+            
             try:
                 await client.start()
             except TypeError:
@@ -182,7 +187,11 @@ async def tiktok_loop():
 
 
 def run_tiktok_thread():
-    asyncio.run(tiktok_loop())
+    print("🔧 إنشاء event loop جديد...")
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    print("🚀 بدء tiktok_loop...")
+    loop.run_until_complete(tiktok_loop())
 
 
 # ------------------ واجهة الويب ------------------
@@ -553,6 +562,10 @@ setInterval(poll, 1500);
 """
 
 if __name__ == "__main__":
-    threading.Thread(target=run_tiktok_thread, daemon=True).start()
+    print("🚀 بدء التطبيق...")
+    tiktok_thread = threading.Thread(target=run_tiktok_thread, daemon=False)
+    tiktok_thread.start()
+    print("✅ تم بدء TikTokLive thread")
+    
     port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port, threaded=True)
